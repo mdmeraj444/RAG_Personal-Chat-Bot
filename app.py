@@ -5,6 +5,8 @@ Premium Streamlit RAG Dashboard
 
 import os
 import time
+import logging
+from html import escape
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -19,7 +21,10 @@ ENV_PATH = Path(__file__).resolve().parent / ".env"
 # Existing environment variables take precedence over values in .env.
 load_dotenv(dotenv_path=ENV_PATH, encoding="utf-8-sig")
 
-INDEX_NAME = "agentic-ai-rag"
+INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "agentic-ai-rag-v2")
+EMBEDDING_MODEL = os.getenv("NVIDIA_EMBEDDING_MODEL", "nvidia/nemotron-3.5-embed-1b")
+LLM_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")
+logger = logging.getLogger(__name__)
 
 # ── Page Config ───────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -500,7 +505,7 @@ html, body, .stApp {{
 @st.cache_resource(show_spinner=False)
 def load_rag():
     embeddings = NVIDIAEmbeddings(
-        model="nvidia/nemotron-3-embed-1b",
+        model=EMBEDDING_MODEL,
         truncate="END",
     )
     vectorstore = PineconeVectorStore(
@@ -508,24 +513,34 @@ def load_rag():
         embedding=embeddings,
     )
     llm = ChatGroq(
-        model="qwen/qwen3.8-27b",
+        model=LLM_MODEL,
         temperature=0.2,
     )
     return vectorstore, llm
 
 
 # ── Core RAG Function ─────────────────────────────────────────────────────────
+def source_details(doc):
+    source = os.path.basename(str(doc.metadata.get("source") or "Unknown document"))
+    try:
+        page = int(doc.metadata["page"]) + 1
+    except (KeyError, TypeError, ValueError):
+        page = "Unknown"
+    return source, page
+
+
 def format_docs(docs):
     formatted = []
     for doc in docs:
-        source = os.path.basename(doc.metadata["source"])
-        page = doc.metadata["page"] + 1
+        source, page = source_details(doc)
         formatted.append(f"[{source}, Page {page}]\n{doc.page_content}")
     return "\n\n---\n\n".join(formatted)
 
 
 def get_answer(vectorstore, llm, question, top_k=3):
     docs = vectorstore.similarity_search(question, k=top_k)
+    if not docs:
+        return "I could not find relevant documents in the configured index.", []
     context = format_docs(docs)
     prompt = f"""You are a helpful assistant that answers questions using ONLY the provided context.
 
@@ -548,15 +563,14 @@ Answer: """
             response = llm.invoke(prompt)
             break
         except Exception as e:
-            if "rate" in str(e).lower() and attempt < 2:
+            if (getattr(e, "status_code", None) == 429 or "rate limit" in str(e).lower()) and attempt < 2:
                 time.sleep(2 ** attempt)  # wait 1s, then 2s
                 continue
-            raise e
+            raise
 
     sources = []
     for doc in docs:
-        source = os.path.basename(doc.metadata["source"])
-        page = doc.metadata["page"] + 1
+        source, page = source_details(doc)
         sources.append({"file": source, "page": page})
     return response.content, sources
 
@@ -566,6 +580,30 @@ def cached_answer(question, top_k):
     """Reuse an identical question for one hour to reduce repeated API usage."""
     vectorstore, llm = load_rag()
     return get_answer(vectorstore, llm, question, top_k)
+
+
+def safe_answer(question, top_k):
+    try:
+        return cached_answer(question, top_k)
+    except Exception as exc:
+        error = str(exc).lower()
+        code = getattr(exc, "status_code", None)
+        # Log only a safe diagnostic; never expose credentials or document text.
+        logger.error("RAG request failed: %s; status=%s", type(exc).__name__, code)
+        if code == 410 or "[410]" in error or "end of life" in error:
+            message = "The configured AI model is discontinued. Update the model and rebuild document embeddings if the embedding model changed."
+        elif code in (401, 403) or any(x in error for x in ("[401]", "[403]", "unauthorized", "forbidden")):
+            message = "API authentication or access failed. Check the configured API keys and permissions."
+        elif code == 429 or "429" in error or "rate limit" in error:
+            message = "API usage limit reached. Please retry later or check your quota."
+        elif "dimension" in error:
+            message = "Vector dimensions do not match. Check the embedding model and Pinecone index configuration."
+        elif code == 404 or "[404]" in error or "not found" in error:
+            message = "A configured model or Pinecone index was not found. Verify the model names and index configuration."
+        else:
+            message = "The RAG pipeline encountered an error. Check the service configuration and application logs."
+        logger.warning("RAG diagnostic: %s", message)
+        return message, []
 
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
@@ -602,7 +640,7 @@ with st.sidebar:
                 <span class="step-icon">{icon}</span>
                 <span>{label}</span>
             </div>
-            <span class="step-ready">✓ Ready</span>
+            <span class="step-ready">Configured</span>
         </div>
         """, unsafe_allow_html=True)
 
@@ -627,10 +665,10 @@ st.markdown(f"""
 <div class="header-card">
     <div class="eyebrow">✦ Meraj Local Chat Bot</div>
     <div class="header-title">Personal Docs Chatbot</div>
-    <div class="header-sub">Ask anything about company policies, procedures, and internal documentation. Answers are grounded in your indexed PDFs — no hallucinations.</div>
+    <div class="header-sub">Ask anything about company policies, procedures, and internal documentation. Answers are grounded in your indexed PDFs.</div>
     <div class="status-badge">
         <div class="pulse-dot"></div>
-        RAG Pipeline Active
+        RAG Pipeline Configured
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -639,31 +677,29 @@ st.markdown(f"""
 st.markdown(f"""
 <div class="stats-row">
     <div class="stat-card">
-        <div class="stat-value">3</div>
+        <div class="stat-value">—</div>
         <div class="stat-label">Documents</div>
-        <div class="stat-sub">↗ PDF indexed</div>
+        <div class="stat-sub">Not measured</div>
     </div>
     <div class="stat-card">
-        <div class="stat-value">17</div>
+        <div class="stat-value">—</div>
         <div class="stat-label">Chunks</div>
-        <div class="stat-sub">↗ Vectorized</div>
+        <div class="stat-sub">Not measured</div>
     </div>
     <div class="stat-card">
-        <div class="stat-value">2048</div>
+        <div class="stat-value">—</div>
         <div class="stat-label">Dimensions</div>
-        <div class="stat-sub">↗ NVIDIA NeMo</div>
+        <div class="stat-sub">Verify with embedding API</div>
     </div>
     <div class="stat-card">
-        <div class="stat-value">Llama 3.3</div>
+        <div class="stat-value">{escape(LLM_MODEL)}</div>
         <div class="stat-label">LLM Model</div>
         <div class="stat-sub">↗ via Groq</div>
     </div>
 </div>
 """, unsafe_allow_html=True)
 
-# Load RAG
-with st.spinner("Connecting to RAG pipeline..."):
-    vectorstore, llm = load_rag()
+# RAG is initialized lazily by safe_answer, so startup failures are handled.
 
 # Sample questions
 st.markdown(f'<div class="sample-label">Try asking</div>', unsafe_allow_html=True)
@@ -678,7 +714,7 @@ for i, q in enumerate(sample_qs):
         if st.button(q, key=f"sample_{i}", use_container_width=True):
             st.session_state.messages.append({"role": "user", "content": q})
             with st.spinner("Thinking..."):
-                answer, sources = cached_answer(q, st.session_state.top_k)
+                answer, sources = safe_answer(q, st.session_state.top_k)
             st.session_state.messages.append({
                 "role": "assistant",
                 "content": answer,
@@ -702,7 +738,7 @@ for msg in st.session_state.messages:
                         st.markdown(f"""
                         <div class="source-item">
                             <span class="source-icon">📄</span>
-                            <span><strong>{s['file']}</strong> — Page {s['page']}</span>
+                            <span><strong>{escape(str(s['file']))}</strong> — Page {escape(str(s['page']))}</span>
                         </div>
                         """, unsafe_allow_html=True)
 
@@ -714,7 +750,7 @@ if question := st.chat_input("Ask about your company documents..."):
 
     with st.chat_message("assistant"):
         with st.spinner("Searching documents..."):
-            answer, sources = cached_answer(question, st.session_state.top_k)
+            answer, sources = safe_answer(question, st.session_state.top_k)
         st.markdown(answer)
         if sources:
             with st.expander(f"📎 Sources used ({len(sources)})"):
@@ -722,7 +758,7 @@ if question := st.chat_input("Ask about your company documents..."):
                     st.markdown(f"""
                     <div class="source-item">
                         <span class="source-icon">📄</span>
-                        <span><strong>{s['file']}</strong> — Page {s['page']}</span>
+                        <span><strong>{escape(str(s['file']))}</strong> — Page {escape(str(s['page']))}</span>
                     </div>
                     """, unsafe_allow_html=True)
 
